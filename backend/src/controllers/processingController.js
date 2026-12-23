@@ -231,8 +231,8 @@ class ProcessingController {
                 stats: {
                     wordCount: wordCount,
                     speakers: speakers.length,
-                    actionItems: structuredData.actionItems.length,
-                    faqs: structuredData.faqs.length
+                    actionItems: (analysis.actionItems || []).length,
+                    faqs: (analysis.faqs || []).length
                 }
             };
 

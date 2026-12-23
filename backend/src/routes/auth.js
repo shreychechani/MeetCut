@@ -1,14 +1,14 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import crypto from 'crypto';
-import axios from 'axios';
 import { OAuth2Client } from 'google-auth-library';
 import User from '../models/User.js';
-import Otp from '../models/Otp.js';
+import { createOtp, useOtp } from '../services/otpService.js';
+import { authLimit, loginLimit, sendCodeLimit } from '../middleware/rateLimits.js';
 import { sendOtpEmail, sendPasswordResetEmail } from '../services/otpEmailService.js';
 
 const router = express.Router();
+router.post('*', authLimit);
 
 // FIX: Lazy-init the Google client so a missing GOOGLE_CLIENT_ID doesn't crash on startup
 let _googleClient = null;
@@ -97,7 +97,9 @@ router.post('/google', async (req, res) => {
       idToken:  credential,
       audience: process.env.GOOGLE_CLIENT_ID,
     });
-    const { sub: googleId, email, name, picture } = ticket.getPayload();
+    const { sub: googleId, email, name, picture, email_verified: emailVerified } = ticket.getPayload();
+    if (!email || !emailVerified)
+      return res.status(400).json({ success: false, message: 'Could not get a verified email from Google' });
 
     const user  = await handleGoogleUser({ googleId, email, name, picture });
     const token = signToken(user._id);
@@ -116,13 +118,23 @@ router.post('/google-token', async (req, res) => {
     if (!accessToken)
       return res.status(400).json({ success: false, message: 'Access token is required' });
 
-    const { data } = await axios.get('https://www.googleapis.com/oauth2/v3/userinfo', {
+    if (!process.env.GOOGLE_CLIENT_ID)
+      return res.status(500).json({ success: false, message: 'Google OAuth not configured on server' });
+
+    // A token Google gave to a different app must not log anyone in here
+    const info = await getGoogleClient().getTokenInfo(accessToken);
+    if (info.aud !== process.env.GOOGLE_CLIENT_ID)
+      return res.status(401).json({ success: false, message: 'Google authentication failed. Please try again.' });
+
+    const reply = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    if (!reply.ok) throw new Error(`Google userinfo returned ${reply.status}`);
+    const data = await reply.json();
 
     const { sub: googleId, email, name, picture } = data;
-    if (!email)
-      return res.status(400).json({ success: false, message: 'Could not retrieve email from Google' });
+    if (!email || !data.email_verified)
+      return res.status(400).json({ success: false, message: 'Could not get a verified email from Google' });
 
     const user  = await handleGoogleUser({ googleId, email, name, picture });
     const token = signToken(user._id);
@@ -135,7 +147,7 @@ router.post('/google-token', async (req, res) => {
 });
 
 // ─── POST /api/auth/send-otp ──────────────────────────────────────────────────
-router.post('/send-otp', async (req, res) => {
+router.post('/send-otp', sendCodeLimit, async (req, res) => {
   try {
     const { email } = req.body;
     if (!email || !/^\S+@\S+\.\S+$/.test(email))
@@ -150,10 +162,7 @@ router.post('/send-otp', async (req, res) => {
     if (existingUser && existingUser.isVerified && existingUser.authMethod !== 'google')
       return res.status(400).json({ success: false, message: 'Email already registered. Please log in instead.' });
 
-    const otp = crypto.randomInt(100000, 999999).toString();
-    await Otp.deleteMany({ email: normalizedEmail });
-    await Otp.create({ email: normalizedEmail, otp });
-
+    const otp = await createOtp(normalizedEmail, 'signup');
     await sendOtpEmail(normalizedEmail, otp);
 
     res.json({ success: true, message: 'OTP sent to your email address' });
@@ -163,36 +172,10 @@ router.post('/send-otp', async (req, res) => {
   }
 });
 
-// ─── POST /api/auth/verify-otp ────────────────────────────────────────────────
-router.post('/verify-otp', async (req, res) => {
-  try {
-    const { email, otp } = req.body;
-    if (!email || !otp)
-      return res.status(400).json({ success: false, message: 'Email and OTP are required' });
-
-    const normalizedEmail = email.toLowerCase().trim();
-    const record = await Otp.findOne({ email: normalizedEmail });
-
-    if (!record)
-      return res.status(400).json({ success: false, message: 'OTP expired or not found. Please request a new one.' });
-
-    if (record.otp !== otp.toString())
-      return res.status(400).json({ success: false, message: 'Invalid OTP. Please check and try again.' });
-
-    // FIX: Don't delete OTP here — delete it during signup so the flow is atomic
-    // Deleting here means if signup fails after verify-otp, user can't retry without re-requesting OTP
-    // We'll keep it and let signup delete it, or let it expire naturally (10 min TTL)
-    res.json({ success: true, message: 'Email verified successfully' });
-  } catch (error) {
-    console.error('[Verify OTP Error]', error.message);
-    res.status(500).json({ success: false, message: 'OTP verification failed.' });
-  }
-});
-
 // ─── POST /api/auth/signup ────────────────────────────────────────────────────
 router.post('/signup', async (req, res) => {
   try {
-    const { fullName, email, password, confirmPassword } = req.body;
+    const { fullName, email, password, confirmPassword, otp } = req.body;
 
     // Input validation
     if (!fullName || !fullName.trim())
@@ -205,35 +188,24 @@ router.post('/signup', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Passwords do not match' });
     if (password.length < 6)
       return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    if (!otp)
+      return res.status(400).json({ success: false, message: 'Enter the code we emailed you' });
 
     const normalizedEmail = email.toLowerCase().trim();
 
-    // Check OTP was verified (OTP record should still exist or was recently verified)
-    // FIX: We verify the OTP record exists OR was just consumed (within last 5 min window)
-    // The OTP record is deleted either by verify-otp or naturally by TTL
-    // Since we changed verify-otp to NOT delete, we clean up here:
-    await Otp.deleteMany({ email: normalizedEmail });
-
     const existing = await User.findOne({ email: normalizedEmail });
 
+    // Never add a password to someone's Google account from the signup form
     if (existing && existing.isVerified && existing.authMethod === 'google') {
-      // Link local auth to Google account
-      existing.fullName   = fullName.trim();
-      existing.password   = password; // pre-save hook hashes
-      existing.authMethod = 'both';
-      await existing.save();
-      const token = signToken(existing._id);
-      return res.status(201).json({
-        success: true,
-        message: 'Account linked successfully',
-        token,
-        user: userPayload(existing),
-      });
+      return res.status(400).json({ success: false, message: 'This email is linked to a Google account. Please use "Continue with Google".' });
     }
-
     if (existing && existing.isVerified) {
       return res.status(400).json({ success: false, message: 'Email already registered. Please log in.' });
     }
+
+    // Proves the person signing up can read this inbox
+    const otpError = await useOtp(normalizedEmail, 'signup', otp);
+    if (otpError) return res.status(400).json({ success: false, message: otpError });
 
     let user;
     if (existing && !existing.isVerified) {
@@ -273,7 +245,7 @@ router.post('/signup', async (req, res) => {
 });
 
 // ─── POST /api/auth/login ─────────────────────────────────────────────────────
-router.post('/login', async (req, res) => {
+router.post('/login', loginLimit, async (req, res) => {
   try {
     const { email, password } = req.body;
 
@@ -384,7 +356,7 @@ router.put('/profile', async (req, res) => {
 });
 
 // ─── POST /api/auth/forgot-password ──────────────────────────────────────────
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', sendCodeLimit, async (req, res) => {
   try {
     const { email } = req.body;
     if (!email)
@@ -401,9 +373,7 @@ router.post('/forgot-password', async (req, res) => {
     if (user.authMethod === 'google' && !user.password)
       return res.status(400).json({ success: false, message: 'This account uses Google Sign-In. No password reset needed.' });
 
-    const otp = crypto.randomInt(100000, 999999).toString();
-    await Otp.deleteMany({ email: normalizedEmail });
-    await Otp.create({ email: normalizedEmail, otp });
+    const otp = await createOtp(normalizedEmail, 'reset');
     await sendPasswordResetEmail(normalizedEmail, otp);
 
     res.json({ success: true, message: 'Password reset OTP sent to your email.' });
@@ -424,15 +394,8 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
 
     const normalizedEmail = email.toLowerCase().trim();
-    const record = await Otp.findOne({ email: normalizedEmail });
-
-    if (!record)
-      return res.status(400).json({ success: false, message: 'OTP expired. Please request a new one.' });
-
-    if (record.otp !== otp.toString())
-      return res.status(400).json({ success: false, message: 'Invalid OTP.' });
-
-    await Otp.deleteMany({ email: normalizedEmail });
+    const otpError = await useOtp(normalizedEmail, 'reset', otp);
+    if (otpError) return res.status(400).json({ success: false, message: otpError });
 
     // FIX: Use findOne + save so the pre('save') hook hashes the new password
     const user = await User.findOne({ email: normalizedEmail });

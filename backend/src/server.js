@@ -18,6 +18,10 @@ connectDB()
 
 const app = express()
 
+// Hosts like Render and Railway sit in front of the app. Without this, every
+// visitor would look like the same person to the rate limits.
+if (process.env.NODE_ENV === 'production') app.set('trust proxy', Number(process.env.TRUST_PROXY || 1))
+
 // ─── CORS ─────────────────────────────────────────────────────────────────────
 app.use(cors({
   origin: [
@@ -34,7 +38,11 @@ app.use(cors({
 app.options('*', cors())
 
 // ─── Body parsers ─────────────────────────────────────────────────────────────
-app.use(express.json({ limit: '50mb' }))
+app.use(express.json({
+  limit: '50mb',
+  // The webhook signature covers the exact bytes that were sent
+  verify: (req, _res, buf) => { if (req.originalUrl.startsWith('/api/webhooks')) req.rawBody = buf },
+}))
 app.use(express.urlencoded({ extended: true, limit: '50mb' }))
 
 // ─── Health / Info ────────────────────────────────────────────────────────────
@@ -50,7 +58,6 @@ app.get('/', (req, res) => {
       googleToken: 'POST /api/auth/google-token',
       me: 'GET  /api/auth/me',
       sendOtp: 'POST /api/auth/send-otp',
-      verifyOtp: 'POST /api/auth/verify-otp',
       forgotPassword: 'POST /api/auth/forgot-password',
       resetPassword: 'POST /api/auth/reset-password',
       generateSummary: 'POST /api/summary/generate',

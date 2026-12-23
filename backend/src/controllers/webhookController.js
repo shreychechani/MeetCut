@@ -1,38 +1,40 @@
 import Meeting from '../models/Meeting.js';
 import crypto from 'crypto';
 
+const MAX_AGE_SECONDS = 5 * 60;
+
 /**
- * Verify Recall.ai webhook signature
+ * Verify that a webhook really came from Recall.ai.
+ * See https://docs.recall.ai/docs/authenticating-requests-from-recallai
  */
-const verifyWebhookSignature = (payload, signature) => {
-  if (!process.env.RECALL_WEBHOOK_SECRET) {
-    console.warn('RECALL_WEBHOOK_SECRET not set, skipping verification');
-    return true;
-  }
-
-  // Bypass signature check for local testing (e.g. Thunder Client)
-  if (process.env.NODE_ENV === 'development' && !signature) {
-    console.warn('No signature provided in development mode, bypassing verification.');
-    return true;
-  }
-
-  try {
-    const hmac = crypto.createHmac('sha256', process.env.RECALL_WEBHOOK_SECRET);
-    const digest = hmac.update(payload).digest('hex');
-    const expectedSignature = `sha256=${digest}`;
-
-    const sigBuffer = Buffer.from(signature || '');
-    const expectedBuffer = Buffer.from(expectedSignature);
-
-    if (sigBuffer.length !== expectedBuffer.length) {
-      return false;
-    }
-
-    return crypto.timingSafeEqual(sigBuffer, expectedBuffer);
-  } catch (error) {
-    console.error('Signature verification error:', error);
+export const verifyWebhookSignature = (rawBody, headers) => {
+  const secret = process.env.RECALL_WEBHOOK_SECRET;
+  if (!secret) {
+    // For local testing only. Never set this on a live server.
+    if (process.env.ALLOW_UNSIGNED_WEBHOOKS === 'true') return true;
+    console.error('RECALL_WEBHOOK_SECRET is not set, so webhooks are refused');
     return false;
   }
+
+  // Older Recall.ai accounts send svix-* headers instead
+  const prefix = headers['webhook-id'] ? 'webhook' : 'svix';
+  const id = headers[`${prefix}-id`];
+  const timestamp = headers[`${prefix}-timestamp`];
+  const signatures = headers[`${prefix}-signature`];
+  if (!rawBody || !id || !timestamp || !signatures) return false;
+
+  const age = Math.abs(Date.now() / 1000 - Number(timestamp));
+  if (!(age <= MAX_AGE_SECONDS)) return false;
+
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+  const expected = crypto.createHmac('sha256', key).update(`${id}.${timestamp}.`).update(rawBody).digest();
+
+  // The header can hold several signatures: "v1,abc v1,def"
+  return signatures.split(' ').some((entry) => {
+    const [version, value = ''] = entry.split(',');
+    const given = Buffer.from(value, 'base64');
+    return version === 'v1' && given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
 };
 
 /**
@@ -41,8 +43,7 @@ const verifyWebhookSignature = (payload, signature) => {
  */
 export const handleRecallWebhook = async (req, res) => {
   try {
-    const signature = req.headers['x-recall-signature'];
-    const isValid = verifyWebhookSignature(JSON.stringify(req.body), signature);
+    const isValid = verifyWebhookSignature(req.rawBody, req.headers);
 
     if (!isValid) {
       console.error('Invalid webhook signature');
@@ -119,14 +120,11 @@ const handleBotComplete = async (meeting, data) => {
       meeting.recordingURL = botStatus.recordingUrl;
       meeting.recordingDuration = botStatus.duration || data?.duration;
     } else {
-       // fallback
+      // Only use the address from Recall.ai's own API, never one from the webhook
       console.warn('⚠️ No recording URL found in Bot Status. The meeting might have been empty or too short.');
-      meeting.recordingURL = data?.video_url;
-      meeting.recordingDuration = data?.duration;
     }
   } catch (error) {
     console.error('Failed to fetch bot status for recording URL', error);
-    meeting.recordingURL = data?.video_url;
   }
 
   // If there's still no recording URL, we should mark it as failed early

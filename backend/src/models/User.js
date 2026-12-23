@@ -31,18 +31,13 @@ const userSchema = new mongoose.Schema({
 
 // ─── Hash password before saving ──────────────────────────────────────────────
 // FIX: Added guard to prevent double-hashing on re-saves (e.g. profile updates)
-userSchema.pre('save', async function (next) {
+userSchema.pre('save', async function () {
   // Skip if password not modified or not set
-  if (!this.isModified('password') || !this.password) return next();
+  if (!this.isModified('password') || !this.password) return;
   // Skip if already a bcrypt hash (starts with $2a, $2b, $2y)
-  if (/^\$2[aby]\$/.test(this.password)) return next();
+  if (/^\$2[aby]\$/.test(this.password)) return;
 
-  try {
-    this.password = await bcrypt.hash(this.password, 12); // FIX: bumped rounds to 12
-    next();
-  } catch (err) {
-    next(err);
-  }
+  this.password = await bcrypt.hash(this.password, 12); // FIX: bumped rounds to 12
 });
 
 // ─── Instance method: compare candidate password with stored hash ──────────────

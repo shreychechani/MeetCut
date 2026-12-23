@@ -71,9 +71,8 @@ const transcriptSchema = new mongoose.Schema({
   updatedAt: { type: Date, default: Date.now },
 });
 
-transcriptSchema.pre('save', function (next) {
+transcriptSchema.pre('save', function () {
   this.updatedAt = new Date();
-  next();
 });
 
 export default mongoose.model('Transcript', transcriptSchema);

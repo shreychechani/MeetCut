@@ -77,16 +77,24 @@ npm install
 Create a `.env` file in the `backend` directory and add your environment variables:
 ```env
 PORT=5000
-MONGODB_URI=your_mongo_db_connection_string
-JWT_SECRET=your_super_secret_jwt_key
+NODE_ENV=development
+MONGO_URI=your_mongo_db_connection_string
+JWT_SECRET=a_long_random_string
 GROQ_API_KEY=your_groq_api_key
 WHISPER_API_KEY=your_whisper_api_key
 RECALL_API_KEY=your_recall_api_key
 RECALL_REGION=us-west-2
-EMAIL_USER=your_email@gmail.com
-EMAIL_PASS=your_email_app_password
+RECALL_WEBHOOK_SECRET=your_recall_webhook_secret
+GMAIL_USER=your_email@gmail.com
+GMAIL_APP_PASSWORD=your_email_app_password
 GOOGLE_CLIENT_ID=your_google_client_id
 ```
+
+Make the `JWT_SECRET` with `openssl rand -base64 48`. Never commit the `.env` file.
+
+The recording bot's webhooks are refused unless `RECALL_WEBHOOK_SECRET` is set. You'll find it in the Recall.ai dashboard and it starts with `whsec_`. To test webhooks on your own computer without it, set `ALLOW_UNSIGNED_WEBHOOKS=true`.
+
+On a live server, set `NODE_ENV=production`.
 
 Start the backend development server:
 ```bash

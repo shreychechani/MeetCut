@@ -123,12 +123,12 @@ function Signup() {
     setOtpError("");
     setLoading(true);
     try {
-      await axios.post(`${API}/api/auth/verify-otp`, { email: formData.email, otp });
       const res = await axios.post(`${API}/api/auth/signup`, {
         fullName: formData.fullName,
         email: formData.email,
         password: formData.password,
         confirmPassword: formData.confirmPassword,
+        otp,
       });
       saveAuth(res.data);
       setStep(2);
